@@ -2,33 +2,40 @@
 CloudShield RED TEAM — Attack Simulator
 ────────────────────────────────────────
 Standalone attacker application that fires realistic attacks
-at the CloudShield defender deployed on Render.
+at the CloudShield defender running on localhost:5000.
 
-Local run:  python attacker.py           (serves on http://127.0.0.1:5001)
-Deployed:   gunicorn -w 1 -b 0.0.0.0:$PORT attacker:app
+Run separately: python attacker.py
+Access at: http://localhost:5001
 """
 
 from flask import Flask, render_template, request, jsonify
+import os
+import hmac
 import requests
 import random
 import json
-import os
 from datetime import datetime
 
 app = Flask(__name__)
 
-# Target CloudShield endpoint — overridable via env var so the same code
-# works against a local defender (http://127.0.0.1:5000/...) or the
-# deployed one, without editing source.
-CLOUDSHIELD_URL = os.environ.get(
-    'CLOUDSHIELD_URL',
-    'https://cloudshield-security.onrender.com/api/ids/analyze'
-)
+# Target CloudShield endpoint
+CLOUDSHIELD_URL = 'https://cloudshield-security.onrender.com/api/ids/analyze' 
 
-# Cross-cloud requests (Render → Render, different services/accounts) are
-# slower than localhost calls, and a free-tier defender may be cold-starting
-# after idling. Give it more room than the original 5s local-loopback value.
-REQUEST_TIMEOUT = int(os.environ.get('REQUEST_TIMEOUT', 20))
+# Must match ATTACK_API_KEY on the CloudShield server. Never hard-code it.
+API_KEY = os.environ.get('ATTACK_API_KEY', '').strip()
+API_HEADERS = {'X-API-Key': API_KEY}
+
+# ── Password protection for the attacker console ───────────
+# Without this, anyone who finds the public URL could fire attacks.
+CONSOLE_PASSWORD = os.environ.get('ATTACKER_PASSWORD', '')
+
+@app.before_request
+def require_password():
+    auth = request.authorization
+    supplied = (auth.password or '') if auth else ''
+    # No password configured means nobody gets in
+    if not CONSOLE_PASSWORD or not hmac.compare_digest(supplied.encode(), CONSOLE_PASSWORD.encode()):
+        return 'Login required', 401, {'WWW-Authenticate': 'Basic realm="Red Team Console"'}
 
 # ── Attack Payload Library ──────────────────────────────────
 ATTACK_PAYLOADS = {
@@ -172,8 +179,7 @@ def fire_attack(attack_type):
         return jsonify({'error': 'Unknown attack'}), 400
     
     payload = ATTACK_PAYLOADS[attack_type]
-    body = request.get_json(silent=True) or {}
-    source_ip = body.get('source_ip') or random.choice(FAKE_IPS)
+    source_ip = request.json.get('source_ip') or random.choice(FAKE_IPS)
     
     try:
         response = requests.post(
@@ -183,9 +189,16 @@ def fire_attack(attack_type):
                 'source_ip': source_ip,
                 'features': payload['features']
             },
-            timeout=REQUEST_TIMEOUT
+            headers=API_HEADERS,
+            timeout=60
         )
         
+        if not response.ok:
+            return jsonify({
+                'success': False,
+                'error': response.json().get('error', f'HTTP {response.status_code}')
+            }), response.status_code
+
         return jsonify({
             'success': True,
             'attack': payload['name'],
@@ -193,15 +206,10 @@ def fire_attack(attack_type):
             'target_response': response.json(),
             'status_code': response.status_code
         })
-    except requests.exceptions.Timeout:
-        return jsonify({
-            'success': False,
-            'error': f'Target timed out after {REQUEST_TIMEOUT}s — CloudShield may be cold-starting (free-tier idle spin-down). Try again in a few seconds.'
-        }), 504
     except requests.exceptions.ConnectionError:
         return jsonify({
             'success': False,
-            'error': f'Target unreachable at {CLOUDSHIELD_URL} — is CloudShield deployed and running?'
+            'error': 'Target unreachable — is CloudShield running on port 5000?'
         }), 503
     except Exception as e:
         return jsonify({
@@ -212,7 +220,7 @@ def fire_attack(attack_type):
 @app.route('/fire-custom', methods=['POST'])
 def fire_custom():
     """Fire a custom-built attack"""
-    data = request.get_json(silent=True) or {}
+    data = request.get_json()
     features = data.get('features', {})
     attack_name = data.get('attack_name', 'Custom Attack')
     source_ip = data.get('source_ip') or random.choice(FAKE_IPS)
@@ -225,8 +233,14 @@ def fire_custom():
                 'source_ip': source_ip,
                 'features': features
             },
-            timeout=REQUEST_TIMEOUT
+            headers=API_HEADERS,
+            timeout=60
         )
+        if not response.ok:
+            return jsonify({
+                'success': False,
+                'error': response.json().get('error', f'HTTP {response.status_code}')
+            }), response.status_code
         return jsonify({
             'success': True,
             'attack': attack_name,
@@ -238,7 +252,7 @@ def fire_custom():
 @app.route('/rapid-fire', methods=['POST'])
 def rapid_fire():
     """Fire multiple attacks in sequence"""
-    data = request.get_json(silent=True) or {}
+    data = request.get_json()
     attack_types = data.get('attacks', [])
     results = []
     
@@ -254,13 +268,15 @@ def rapid_fire():
                         'source_ip': source_ip,
                         'features': payload['features']
                     },
-                    timeout=REQUEST_TIMEOUT
+                    headers=API_HEADERS,
+                    timeout=60
                 )
                 results.append({
                     'attack': payload['name'],
                     'source_ip': source_ip,
                     'verdict': response.json().get('verdict', 'unknown'),
-                    'success': True
+                    'success': response.ok,
+                    'error': None if response.ok else response.json().get('error')
                 })
             except Exception as e:
                 results.append({
@@ -273,13 +289,11 @@ def rapid_fire():
 
 # ── Run ────────────────────────────────────────────────────
 if __name__ == '__main__':
-    port = int(os.environ.get('PORT', 5001))
-    debug_mode = os.environ.get('FLASK_ENV') != 'production'
     print("=" * 60)
     print("  🔴 CLOUDSHIELD RED TEAM — Attack Simulator")
     print("=" * 60)
     print(f"  Target: {CLOUDSHIELD_URL}")
-    print(f"  Timeout: {REQUEST_TIMEOUT}s")
-    print(f"  Listening on: 0.0.0.0:{port}")
+    print(f"  API key: {'loaded' if API_KEY else 'NOT SET - attacks will be rejected'}")
+    print(f"  Console: http://127.0.0.1:5001")
     print("=" * 60)
-    app.run(host='0.0.0.0', port=port, debug=debug_mode)
+    app.run(port=5001)
